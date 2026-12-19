@@ -909,8 +909,8 @@ body.dashboard-active #dashboardTab{
 </div>
 
 <script>
-const APP_VERSION="v1.1-portable-file-save";
-const APP_BUILD_UPDATED_AT="2026-07-01T05:39:20Z";
+const APP_VERSION="v1.2-fixed-countdowns";
+const APP_BUILD_UPDATED_AT="2026-12-19";
 const STORAGE_KEY="aircraftPilotTrackerProV2";
 const PORTABLE_APP_NAME="MX Currency Tracker";
 const PORTABLE_SCHEMA_VERSION=1;
@@ -979,10 +979,26 @@ let activeFileName="";
 let lastLoadedAt="";
 let lastPortableSavedAt="";
 let hasUnsavedChanges=false;
+const editedPilotCountdowns=new Set();
+const MS_PER_DAY=86400000;
 
 function todayISO(){return new Date().toISOString().slice(0,10);}
 
 function nowISO(){return new Date().toISOString();}
+
+function localDateISO(d=new Date()){
+  return [String(d.getFullYear()).padStart(4,"0"),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+}
+
+function dateFromCountdown(value,base){
+  const digits=String(value).trim();
+  if(!/^\d+$/.test(digits))return "";
+  const days=Number(digits);
+  if(!Number.isSafeInteger(days))return "";
+  const result=new Date(Date.parse(base+"T00:00:00Z")+days*MS_PER_DAY);
+  if(!Number.isFinite(result.getTime()) || result.getUTCFullYear()>9999)return "";
+  return result.toISOString().slice(0,10);
+}
 
 function isFileSystemAccessSupported(){
   return "showOpenFilePicker" in window && "showSaveFilePicker" in window;
@@ -1189,8 +1205,7 @@ function addMonthsEndOfMonth(d,n){
 
 function daysUntil(d){
   if(!d)return 99999;
-  let t=new Date(); t.setHours(0,0,0,0);
-  return Math.ceil((new Date(d+"T00:00:00")-t)/86400000);
+  return (Date.parse(d+"T00:00:00Z")-Date.parse(localDateISO()+"T00:00:00Z"))/MS_PER_DAY;
 }
 
 function daysSince(d){
@@ -1438,8 +1453,9 @@ async function loadPortableDataFile(){
 
 async function savePortableDataFile(){
   const localBeforeSave=lastSavedAt || localSavedAt();
-  syncProfileFromForm();
+  if(!syncProfileFromForm())return;
   save();
+  renderAll();
   const data=localStateEnvelope(lastSavedAt);
   const fileName=activeFileLabel();
 
@@ -1481,8 +1497,9 @@ async function savePortableDataFile(){
 
 function exportPortableDataFile(){
   const wasDirty=hasUnsavedChanges;
-  syncProfileFromForm();
+  if(!syncProfileFromForm())return;
   save(false);
+  renderAll();
   downloadJson(localStateEnvelope(lastSavedAt),PORTABLE_FILENAME);
   hasUnsavedChanges=wasDirty;
   setPortableStatus(portableFileConnected?"file":"local","Exported a separate JSON copy. Active file was not replaced.");
@@ -1536,7 +1553,29 @@ function getVal(id){
 }
 
 function syncProfileFromForm(){
-  Object.keys(profile).forEach(k=>profile[k]=getVal(k));
+  const next={...profile};
+  Object.keys(profile).forEach(k=>next[k]=getVal(k));
+  const base=localDateISO();
+  for(const c of PILOT_CURRENCY){
+    if(next[c.modeKey]!=="days" || !editedPilotCountdowns.has(c.key))continue;
+    const due=dateFromCountdown(next[c.daysKey],base);
+    if(!due){
+      alert(`${c.title}: enter a non-negative whole number of days, or choose Due Date or Last Completed.`);
+      document.getElementById(c.daysKey).focus();
+      return false;
+    }
+    next[c.modeKey]="due";
+    next[c.dueKey]=due;
+    next[c.daysKey]="";
+  }
+  profile=next;
+  populate();
+  return true;
+}
+
+function recordPilotCountdownEdit(key){
+  editedPilotCountdowns.add(key);
+  updatePilotModeVisibility(key);
 }
 
 function renderPilotCurrencyFields(){
@@ -1561,7 +1600,7 @@ function renderPilotCurrencyFields(){
         </div>
         <div id="${c.key}DaysWrap" class="span2 hidden">
           <label>${c.title} Due in Days</label>
-          <input id="${c.daysKey}" type="number" min="0" step="1" inputmode="numeric">
+          <input id="${c.daysKey}" type="number" min="0" step="1" inputmode="numeric" oninput="recordPilotCountdownEdit('${c.key}')">
         </div>
       </div>
       <div class="field-note" id="${c.key}Note"></div>
@@ -1578,11 +1617,18 @@ function updatePilotModeVisibility(key){
   let note="";
   if(mode==="last")note="Uses the original calculation from the last completed date.";
   if(mode==="due")note="Uses this due date directly.";
-  if(mode==="days")note="Calculates due date from today plus the number of days entered.";
+  if(mode==="days"){
+    const days=getVal(c.daysKey);
+    const preview=editedPilotCountdowns.has(key) ? dateFromCountdown(days,localDateISO()) : "";
+    note=preview ? `Saving will set a fixed Due Date of ${preview}.`
+      : !editedPilotCountdowns.has(key) && days!=="" ? "Older countdown: no fixed date was saved. Check your logbook and enter the verified Due Date."
+      : "Enter a whole number of days. Saving converts it to a fixed Due Date.";
+  }
   document.getElementById(`${key}Note`).textContent=note;
 }
 
 function populate(){
+  editedPilotCountdowns.clear();
   Object.keys(profile).forEach(k=>setVal(k,profile[k]));
   PILOT_CURRENCY.forEach(c=>updatePilotModeVisibility(c.key));
 }
@@ -1632,7 +1678,7 @@ function medicalRules(){
 function dueFromPilotConfig(c){
   const mode=profile[c.modeKey]||"last";
   if(mode==="due")return profile[c.dueKey]||"";
-  if(mode==="days")return profile[c.daysKey]!=="" ? addDays(todayISO(),Number(profile[c.daysKey])) : "";
+  if(mode==="days")return ""; // Old records have no reliable date anchor.
   return c.calc(profile[c.legacy]);
 }
 
@@ -1640,7 +1686,9 @@ function pilotRuleFromConfig(c){
   const mode=profile[c.modeKey]||"last";
   let modeNote=c.notes;
   if(mode==="due")modeNote="Manual due date entered by user.";
-  if(mode==="days")modeNote=`Manual countdown: due in ${profile[c.daysKey]||"?"} days from today.`;
+  if(mode==="days")modeNote=profile[c.daysKey]!==""
+    ? "Older countdown has no fixed deadline. Verify it in your logbook and enter a Due Date."
+    : "Enter a verified Due Date or save a new countdown in Setup.";
   return {
     id:c.modeKey,
     type:"Pilot",
@@ -1860,7 +1908,7 @@ function goToSetting(id){
 }
 
 function saveProfile(){
-  syncProfileFromForm();
+  if(!syncProfileFromForm())return;
   save();
   renderAll();
   alert("Saved.");
@@ -1900,8 +1948,9 @@ function deleteCustomItem(id){
 
 function backupData(){
   const wasDirty=hasUnsavedChanges;
-  syncProfileFromForm();
+  if(!syncProfileFromForm())return;
   save(false);
+  renderAll();
   hasUnsavedChanges=wasDirty;
   renderStorageStatus();
   const data={app:"Aircraft & Pilot Compliance Tracker",version:"3.2",exportedAt:new Date().toISOString(),profile,customItems};
@@ -1976,6 +2025,16 @@ async function initApp(){
   showTab("dashboard");
   await tryRememberedPortableFile();
   renderAll();
+  let renderedDate=localDateISO();
+  const refreshCalendarDay=()=>{
+    const day=localDateISO();
+    if(day===renderedDate)return;
+    renderedDate=day;
+    renderAll();
+    PILOT_CURRENCY.forEach(c=>updatePilotModeVisibility(c.key));
+  };
+  document.addEventListener("visibilitychange",refreshCalendarDay);
+  setInterval(refreshCalendarDay,30000);
 }
 
 initApp();
